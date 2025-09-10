@@ -1,0 +1,298 @@
+---
+title: "Uber Survey Science"
+output: html_notebook
+---
+```{r}
+#Clear workspace
+rm(list = ls())
+
+#Set working directory 
+ setwd("~/Desktop/Uber Survey")
+```
+
+```{r}
+#Load relevant packages
+library(survival)
+library(survminer)
+library(dplyr)
+library(ggplot2)
+library(glmnet)
+library(ggthemes)
+library(broom)
+```
+
+```{r}
+#upload Datasets 
+employee_data <- read.csv("exercise_employee_data.csv", stringsAsFactors = FALSE) #21485 obs
+survey_data <- read.csv("exercise_survey_data.csv", stringsAsFactors = FALSE) #11606 obs
+
+#Merge Datasets on Emp.ID
+merged_data <- merge(employee_data, survey_data, by = "Emp.ID")
+
+#view data 
+head(merged_data)
+```
+
+```{r}
+#Table data to see groupings of Employees
+table(merged_data$Level)
+table(merged_data$Country)
+table(merged_data$High.Level.Org)
+```
+```{r}
+#Add a Terminated column based on Termination Date
+merged_data <- merged_data %>%
+  mutate(Termination.Date = na_if(trimws(Termination.Date), "")) %>%
+  mutate(Terminated = if_else(!is.na(Termination.Date), "Yes", "No"))
+
+#View
+head(merged_data[, c("Emp.ID", "Termination.Date", "Terminated")])
+
+#Table to see how many employees have been terminated in our dataset
+table(merged_data$Terminated)
+```
+```{r}
+#Add a Managerial column based IF direct reports >0
+merged_data <- merged_data %>%
+  mutate(
+    Manager = case_when(
+      !is.na(Number.of.Direct.Reports) & Number.of.Direct.Reports > 0 ~ "Yes",
+      TRUE ~ "No"
+    )
+  )
+
+table(merged_data$Manager)
+```
+```{r}
+#Table to see how many managers v. IC's have been terminated
+table(merged_data$Manager, merged_data$Terminated)
+```
+
+```{r}
+#Termination rate by Level 
+termination_by_level <- merged_data %>%
+  group_by(Level) %>%
+  summarise(
+    Total_Employees = n(),
+    Terminated_Count = sum(Terminated == "Yes"),
+    Termination_Rate = round(100 * Terminated_Count / Total_Employees, 2),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Termination_Rate))
+
+#Termination rate by High Level.Org 
+termination_by_org <- merged_data %>%
+  group_by(High.Level.Org) %>%
+  summarise(
+    Total_Employees = n(),
+    Terminated_Count = sum(Terminated == "Yes"),
+    Termination_Rate = round(100 * Terminated_Count / Total_Employees, 2),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Termination_Rate))
+
+#View results
+termination_by_level
+termination_by_org
+```
+```{r}
+#Average tenure in months before termination by High.Level.Org
+avg_tenure_by_org <- merged_data %>%
+  filter(Terminated == "Yes") %>%
+  group_by(High.Level.Org) %>%
+  summarise(
+    Terminated_Count = n(),
+    Avg_Tenure_Before_Termination = round(mean(Time.in.Job.Profile.Months, na.rm = TRUE), 2),
+    Median_Tenure_Before_Termination = round(median(Time.in.Job.Profile.Months, na.rm = TRUE), 2),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Avg_Tenure_Before_Termination))
+
+avg_tenure_by_org
+```
+```{r}
+#average response valeu for each question
+survey_questions <- merged_data %>%
+  select(
+    Skills.are.well.utilized:Reasonable.workload   # adjust if needed
+  )
+
+question_means <- colMeans(survey_questions, na.rm = TRUE)
+
+question_means
+```
+
+
+```{r}
+#outcome + only survey predictors
+driver_data <- merged_data %>%
+  mutate(
+    Attrition = ifelse(Terminated == "Yes", 1, 0)
+  ) %>%
+  select(
+    Attrition,
+    Skills.are.well.utilized:Reasonable.workload   
+  )
+
+#Remove missing rows - only want use "complete" cases
+driver_data <- na.omit(driver_data)
+
+#model matrix 
+x <- model.matrix(Attrition ~ ., driver_data)[, -1]
+y <- driver_data$Attrition
+
+#LASSO with cross-validation
+set.seed(123)  # reproducibility
+cv.lasso <- cv.glmnet(x, y, family = "binomial", alpha = 1)
+
+#Plot cross-validation error
+plot(cv.lasso)
+
+#Extract coefficients at optimal lambda
+lasso_coefs <- coef(cv.lasso, s = "lambda.min")
+
+#Convert to tidy dataframe
+coef_df <- data.frame(
+  Feature = rownames(lasso_coefs),
+  Coefficient = as.numeric(lasso_coefs)
+) %>%
+  filter(Feature != "(Intercept)") %>%
+  mutate(Importance = abs(Coefficient)) %>%
+  arrange(desc(Importance))
+
+#show all drivers
+head(coef_df,21)
+```
+
+```{r}
+# Calculate Odds Ratios for top 5 drivers
+top5_or <- top5 %>%
+  mutate(
+    Odds_Ratio = round(exp(Coefficient), 3),
+    Interpretation = ifelse(
+      Odds_Ratio > 1,
+      paste0("1-unit increase → ", round((Odds_Ratio - 1) * 100, 1), "% higher odds of attrition"),
+      paste0("1-unit increase → ", round((1 - Odds_Ratio) * 100, 1), "% lower odds of attrition")
+    )
+  )
+
+top5_or
+```
+```{r}
+#Top 5 drivers
+top5 <- coef_df %>%
+  slice_max(order_by = Importance, n = 5)
+
+# Plot
+ggplot(top5, aes(x = reorder(Feature, Importance), 
+                 y = Importance, 
+                 fill = Coefficient > 0)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  labs(
+    title = "Top 5 Drivers of Employee Attrition",
+    x = "Survey Feature",
+    y = "Relative Importance (|Coefficient|)"
+  ) +
+  scale_fill_manual(values = c("TRUE" = "#1F77B4", "FALSE" = "#D62728")) +
+  theme_economist(base_size = 14) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.2)))
+```
+```{r}
+#driver analysis for sperate org
+run_driver_analysis <- function(data, org_name) {
+  
+  #Filter org
+  df <- data %>%
+    filter(High.Level.Org == org_name) %>%
+    mutate(Attrition = ifelse(Terminated == "Yes", 1, 0)) %>%
+    select(Attrition, Skills.are.well.utilized:Reasonable.workload) %>%
+    na.omit()
+  
+  if(nrow(df) < 20) return(NULL)
+  
+  #Model matrix
+  x <- model.matrix(Attrition ~ ., df)[, -1]
+  y <- df$Attrition
+  
+  #LASSO
+  set.seed(123)
+  cv.lasso <- cv.glmnet(x, y, family = "binomial", alpha = 1)
+  
+  #Extract coefficients
+  coefs <- coef(cv.lasso, s = "lambda.min")
+  coef_df <- data.frame(
+    Feature = rownames(coefs),
+    Coefficient = as.numeric(coefs)
+  ) %>%
+    filter(Feature != "(Intercept)") %>%
+    mutate(Importance = abs(Coefficient)) %>%
+    arrange(desc(Importance)) %>%
+    slice_head(n = 5) %>%
+    mutate(Org = org_name,
+           Odds_Ratio = round(exp(Coefficient), 2))
+  
+  return(coef_df)
+}
+
+#Corporate G&A
+drivers_corp <- run_driver_analysis(merged_data, "Corporate G&A")
+
+#Core Business
+drivers_core <- run_driver_analysis(merged_data, "Core Business")
+
+#Combine results
+drivers_compare <- bind_rows(drivers_corp, drivers_core)
+
+drivers_compare
+```
+```{r}
+#chart with Economist theme
+ggplot(drivers_compare, aes(x = reorder(Feature, Importance), 
+                            y = Importance, 
+                            fill = Coefficient > 0)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  facet_wrap(~ Org, scales = "free_y") +
+  labs(
+    title = "Top 5 Drivers of Employee Attrition",
+    subtitle = "Corporate G&A vs Core Business",
+    x = "Survey Feature",
+    y = "Relative Importance (|Coefficient|)"
+  ) +
+  scale_fill_manual(values = c("TRUE" = "#1F77B4", "FALSE" = "#D62728")) +  # economist colors
+  theme_economist(base_size = 14) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.2)))
+```
+
+```{r}
+#Test GLM
+# (1 = terminated, 0 = not terminated)
+merged_data <- merged_data %>%
+  mutate(Terminated_bin = ifelse(Terminated == "Yes", 1, 0))
+
+# Select survey question columns
+survey_questions <- merged_data %>%
+  select(Skills.are.well.utilized:Reasonable.workload)
+
+# Fit logistic regression model
+driver_model <- glm(
+  Terminated_bin ~ .,
+  data = cbind(merged_data["Terminated_bin"], survey_questions),
+  family = binomial
+)
+
+# Summary of results
+summary(driver_model)
+
+# Get odds ratios for easier interpretation
+exp(coef(driver_model))
+```
+
+
+
+
+
+
+
+
